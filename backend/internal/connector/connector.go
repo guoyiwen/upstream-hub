@@ -11,6 +11,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ type Channel struct {
 
 // AuthSession 登录后产生的会话凭据。明文，由 channel 层负责加密落库。
 type AuthSession struct {
-	// UserID 上游账号 ID 字符串。NewAPI 必须在后续请求头里附带 `New-Api-User: <id>`。
+	// UserID 上游账号 ID 字符串。旧版 NewAPI 必须在后续请求头里附带 `New-Api-User: <id>`。
 	// 不是机密信息，channel 层按明文存。
 	UserID      string
 	AccessToken string
@@ -78,6 +79,20 @@ type Connector interface {
 	CheckAuth(ctx context.Context, channel *Channel, session *AuthSession) error
 	GetBalance(ctx context.Context, channel *Channel, session *AuthSession) (*BalanceResult, error)
 	GetRates(ctx context.Context, channel *Channel, session *AuthSession) ([]RateResult, error)
+}
+
+// ErrRefreshUnsupported 当前会话不带刷新凭据，无法续期，只能重新登录。
+var ErrRefreshUnsupported = errors.New("session refresh is not supported")
+
+// NewAPIRefreshCookieName 新版 NewAPI 登录后下发的刷新令牌 Cookie，只用于续期接口。
+const NewAPIRefreshCookieName = "new_api_refresh"
+
+// SessionRefresher 可选接口：能在不重新登录（不打码）的前提下续期会话的 Connector 实现它。
+//
+// 刷新凭据通常一次性有效，调用方必须把返回的新会话落库，旧会话不可再用。
+// 会话不支持续期时返回 ErrRefreshUnsupported。
+type SessionRefresher interface {
+	RefreshSession(ctx context.Context, channel *Channel, session *AuthSession) (*AuthSession, error)
 }
 
 // Factory 构造一个全新的 Connector 实例。

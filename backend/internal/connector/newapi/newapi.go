@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,13 @@ import (
 	"github.com/go-resty/resty/v2"
 	"github.com/worryzyy/upstream-hub/internal/connector"
 )
+
+// codeAuthUnauthorized 新版 NewAPI（v1.0.0-rc.22 起）鉴权失败的错误码；
+// 只带 Cookie、不带 Authorization 头时也会返回它。旧版响应没有 code 字段。
+const codeAuthUnauthorized = "AUTH_UNAUTHORIZED"
+
+// defaultAccessTokenTTL 新版登录响应缺少过期时间时的兜底有效期。
+const defaultAccessTokenTTL = 15 * time.Minute
 
 func init() {
 	connector.Register(connector.TypeNewAPI, func() connector.Connector { return New() })
@@ -88,10 +96,23 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	var data struct {
 		Require2FA bool  `json:"require_2fa"`
 		ID         int64 `json:"id"`
+		// 以下为新版（v1.0.0-rc.22 起）字段：登录直接返回短期访问令牌，不再使用 session cookie。
+		RequireVerification bool `json:"require_verification"`
+		authBundle
 	}
-	_ = json.Unmarshal(wrapped.Data, &data)
-	if data.Require2FA {
+	if err := json.Unmarshal(wrapped.Data, &data); err != nil {
+		return nil, fmt.Errorf("newapi login data decode: %w", err)
+	}
+	if data.Require2FA || data.RequireVerification {
 		return nil, errors.New("newapi account requires 2FA; please disable it for monitoring accounts")
+	}
+
+	if data.AccessToken != "" {
+		session, err := data.authBundle.toSession(resp.Cookies())
+		if err != nil {
+			return nil, fmt.Errorf("newapi login: %w", err)
+		}
+		return session, nil
 	}
 
 	cookie := joinCookies(resp.Cookies())
@@ -110,11 +131,89 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	}, nil
 }
 
+// authBundle 新版 NewAPI 登录与刷新接口共用的响应结构。
+type authBundle struct {
+	AccessToken     string `json:"access_token"`
+	AccessExpiresAt int64  `json:"access_expires_at"`
+	User            struct {
+		ID int64 `json:"id"`
+	} `json:"user"`
+}
+
+// toSession 转成 AuthSession；刷新令牌 Cookie 存进 Cookie 字段，供 RefreshSession 使用。
+func (b authBundle) toSession(cookies []*http.Cookie) (*connector.AuthSession, error) {
+	if b.AccessToken == "" {
+		return nil, errors.New("missing access token in response")
+	}
+	if b.User.ID == 0 {
+		return nil, errors.New("missing user id in response")
+	}
+	session := &connector.AuthSession{
+		UserID:      strconv.FormatInt(b.User.ID, 10),
+		AccessToken: b.AccessToken,
+		ExpiresAt:   time.Now().Add(defaultAccessTokenTTL),
+	}
+	if b.AccessExpiresAt > 0 {
+		session.ExpiresAt = time.Unix(b.AccessExpiresAt, 0)
+	}
+	for _, cookie := range cookies {
+		if cookie.Name == connector.NewAPIRefreshCookieName && cookie.Value != "" {
+			session.Cookie = cookie.Name + "=" + cookie.Value
+		}
+	}
+	return session, nil
+}
+
+// RefreshSession 用刷新令牌换取新的访问令牌，无需账号密码和打码。仅新版 NewAPI 的登录会话支持。
+// 上游每次都会轮换刷新令牌，旧令牌随即失效。
+func (c *Client) RefreshSession(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.AuthSession, error) {
+	if session == nil || !strings.HasPrefix(session.Cookie, connector.NewAPIRefreshCookieName+"=") {
+		return nil, connector.ErrRefreshUnsupported
+	}
+	site := strings.TrimRight(ch.SiteURL, "/")
+	parsed, err := url.Parse(site)
+	if err != nil {
+		return nil, fmt.Errorf("newapi refresh: parse site url: %w", err)
+	}
+	resp, err := c.http.R().
+		SetContext(ctx).
+		SetHeader("Cookie", session.Cookie).
+		// 上游对该接口做同源校验，缺少 Origin 会返回 403。
+		SetHeader("Origin", parsed.Scheme+"://"+parsed.Host).
+		Post(site + "/api/user/auth/refresh")
+	if err != nil {
+		return nil, fmt.Errorf("newapi refresh http: %w", err)
+	}
+	if resp.IsError() {
+		return nil, fmt.Errorf("newapi refresh: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+	}
+	var wrapped newapiResp
+	if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
+		return nil, fmt.Errorf("newapi refresh decode: %w", err)
+	}
+	if !wrapped.Success {
+		return nil, fmt.Errorf("newapi refresh: %s", wrapped.Message)
+	}
+	var bundle authBundle
+	if err := json.Unmarshal(wrapped.Data, &bundle); err != nil {
+		return nil, fmt.Errorf("newapi refresh data decode: %w", err)
+	}
+	refreshed, err := bundle.toSession(resp.Cookies())
+	if err != nil {
+		return nil, fmt.Errorf("newapi refresh: %w", err)
+	}
+	return refreshed, nil
+}
+
 func (c *Client) CheckAuth(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) error {
-	if session == nil || session.Cookie == "" {
-		return errors.New("missing newapi cookie")
+	if session == nil || (session.AccessToken == "" && session.Cookie == "") {
+		return errors.New("missing newapi access token or cookie")
 	}
 	_, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self", session)
+	var statusErr *connector.StatusError
+	if session.AccessToken == "" && errors.As(err, &statusErr) && statusErr.Code == codeAuthUnauthorized {
+		return fmt.Errorf("%w：%w", connector.ErrCookieAuthUnsupported, err)
+	}
 	return err
 }
 
@@ -182,10 +281,13 @@ func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *c
 func (c *Client) getJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
 	req := c.http.R().SetContext(ctx)
 	if session != nil {
-		if session.Cookie != "" {
+		// 访问令牌优先；Cookie 仅用于不支持令牌登录态的旧版站点。
+		if session.AccessToken != "" {
+			req.SetHeader("Authorization", "Bearer "+session.AccessToken)
+		} else if session.Cookie != "" {
 			req.SetHeader("Cookie", session.Cookie)
 		}
-		// NewAPI 即便用 session 鉴权也要求带 New-Api-User 头（"unauthorized, New-Api-User header not provided"）。
+		// 旧版 NewAPI 即便用 session 鉴权也要求带 New-Api-User 头（"unauthorized, New-Api-User header not provided"）。
 		if session.UserID != "" {
 			req.SetHeader("New-Api-User", session.UserID)
 		}
