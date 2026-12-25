@@ -32,7 +32,7 @@ const (
 //
 // CredentialMode + PasswordCipher 的语义重载：
 //   - password 模式（默认）：Username + PasswordCipher 存账号密码，由 Connector.Login 用
-//   - token    模式：PasswordCipher 存 JSON blob（NewAPI: {cookie,user_id} / Sub2API: {access_token}），
+//   - token    模式：PasswordCipher 存 JSON blob（NewAPI: {access_token,cookie,user_id} / Sub2API: {access_token}），
 //     channel.Service 解析后直接构造 AuthSession，跳过 Login。Username 字段在 token 模式下保留
 //     用户填写的备注（一般是邮箱），仅做展示。
 //

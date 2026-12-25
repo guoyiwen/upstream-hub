@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -52,11 +54,16 @@ func NewService(
 
 // NewAPITokenCredential token 模式下 NewAPI 的凭据 JSON 结构。
 //
-// Cookie：浏览器 DevTools 里拷出来的整条 Cookie 头
-// UserID：上游账号 ID（NewAPI 个人设置页可见，作为 New-Api-User 请求头必填）
+// AccessToken 与 Cookie 二选一，同时填写时以 AccessToken 为准。
+//
+// AccessToken：站点安全设置里创建的访问令牌；v1.0.0-rc.22 及以上版本只支持这种方式
+// Cookie：浏览器 DevTools 里拷出来的整条 Cookie 头，仅旧版站点可用
+// UserID：上游账号 ID（NewAPI 个人设置页可见，作为 New-Api-User 请求头）；使用 Cookie 时必填，
+// 使用 AccessToken 时仅旧版站点需要
 type NewAPITokenCredential struct {
-	Cookie string `json:"cookie"`
-	UserID string `json:"user_id"`
+	AccessToken string `json:"access_token,omitempty"`
+	Cookie      string `json:"cookie"`
+	UserID      string `json:"user_id"`
 }
 
 // Sub2APITokenCredential token 模式下 Sub2API 的凭据。
@@ -255,11 +262,17 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
 			return fmt.Errorf("解析 NewAPI 凭据 JSON 失败：%w", err)
 		}
+		if token := normalizeAccessToken(cred.AccessToken); token != "" {
+			if isJWT(token) {
+				return errors.New("这是网页登录的临时令牌，很快会过期；请在站点的安全设置里创建访问令牌")
+			}
+			return nil
+		}
 		if strings.TrimSpace(cred.Cookie) == "" {
-			return errors.New("NewAPI token 模式需要 Cookie")
+			return errors.New("NewAPI token 模式需要访问令牌或 Cookie")
 		}
 		if strings.TrimSpace(cred.UserID) == "" {
-			return errors.New("NewAPI token 模式需要 User ID（在 NewAPI 个人设置页查看）")
+			return errors.New("NewAPI 使用 Cookie 时需要 User ID（在 NewAPI 个人设置页查看）")
 		}
 	case storage.ChannelTypeSub2API:
 		var cred Sub2APITokenCredential
@@ -273,6 +286,42 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		return fmt.Errorf("unknown channel type: %s", channelType)
 	}
 	return nil
+}
+
+// normalizeAccessToken 去掉首尾空白，以及从请求头里一起复制过来的 "Bearer " 前缀。
+func normalizeAccessToken(raw string) string {
+	parts := strings.Fields(raw)
+	if len(parts) > 0 && strings.EqualFold(parts[0], "Bearer") {
+		parts = parts[1:]
+	}
+	return strings.Join(parts, " ")
+}
+
+// isJWT 判断令牌是否为 JWT。NewAPI 的长期访问令牌都不是 JWT，只有网页登录态才是。
+func isJWT(token string) bool {
+	return strings.HasPrefix(token, "eyJ") && strings.Count(token, ".") == 2
+}
+
+// tokenCheckErrorMessage 按失败原因生成提示，避免把网络故障、权限不足也说成 token 失效。
+func tokenCheckErrorMessage(err error) string {
+	if errors.Is(err, connector.ErrCookieAuthUnsupported) {
+		return err.Error()
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return "无法连接上游，未能校验 token：" + err.Error()
+	}
+	var statusErr *connector.StatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusUnauthorized:
+		case http.StatusForbidden:
+			return "上游拒绝访问，请检查 token 权限：" + err.Error()
+		default:
+			return "上游返回异常，未能校验 token：" + err.Error()
+		}
+	}
+	return "token 已失效，请重新粘贴凭据：" + err.Error()
 }
 
 func (s *Service) Delete(id uint) error {
@@ -323,9 +372,10 @@ func (s *Service) buildSessionFromToken(c *storage.Channel) (*connector.AuthSess
 			return nil, fmt.Errorf("parse newapi token credential: %w", err)
 		}
 		return &connector.AuthSession{
-			UserID:    cred.UserID,
-			Cookie:    cred.Cookie,
-			ExpiresAt: time.Now().Add(tokenSessionTTL),
+			UserID:      strings.TrimSpace(cred.UserID),
+			AccessToken: normalizeAccessToken(cred.AccessToken),
+			Cookie:      cred.Cookie,
+			ExpiresAt:   time.Now().Add(tokenSessionTTL),
 		}, nil
 	case storage.ChannelTypeSub2API:
 		var cred Sub2APITokenCredential
@@ -391,7 +441,7 @@ func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pag
 	return provider.SolveTurnstile(ctx, siteKey, pageURL)
 }
 
-// EnsureSession 优先复用未过期的 session，否则重新登录并加密回写。
+// EnsureSession 优先复用未过期的 session，其次尝试续期，最后才重新登录并加密回写。
 //
 // token 模式：
 //   - 跳过 AuthSessions 表与 Login 调用
@@ -413,7 +463,7 @@ func (s *Service) EnsureSession(
 		}
 		// 走一次 CheckAuth 确认 token 仍有效。失败立即标 last_error，调用方往上抛错。
 		if err := conn.CheckAuth(ctx, resolved, session); err != nil {
-			msg := "token 已失效，请重新粘贴凭据：" + err.Error()
+			msg := tokenCheckErrorMessage(err)
 			progress.Fail(ctx, progress.StageSession, msg)
 			_ = s.Channels.SetLastError(c.ID, msg)
 			return nil, errors.New(msg)
@@ -427,20 +477,83 @@ func (s *Service) EnsureSession(
 	if err != nil {
 		return nil, err
 	}
-	if saved != nil && saved.ExpiresAt != nil && time.Until(*saved.ExpiresAt) > SessionRefreshThreshold {
+	if saved != nil {
+		usable := saved.ExpiresAt != nil && time.Until(*saved.ExpiresAt) > SessionRefreshThreshold
 		session, err := s.decryptSession(saved)
-		if err != nil {
+		if err != nil && usable {
 			return nil, err
 		}
-		// 轻量校验现有 session，不通过则继续走重新登录。
-		progress.Start(ctx, progress.StageSession, "校验已有会话…")
-		if err := conn.CheckAuth(ctx, resolved, session); err == nil {
-			progress.OK(ctx, progress.StageSession, "复用现有会话")
-			return session, nil
+		if usable {
+			// 轻量校验现有 session，不通过则继续走续期 / 重新登录。
+			progress.Start(ctx, progress.StageSession, "校验已有会话…")
+			if err := conn.CheckAuth(ctx, resolved, session); err == nil {
+				progress.OK(ctx, progress.StageSession, "复用现有会话")
+				return session, nil
+			}
 		}
-		progress.OK(ctx, progress.StageSession, "会话已失效，重新登录")
+		// 过期会话解密失败时没有可续期的凭据，直接重新登录。
+		if err == nil {
+			refreshed, err := s.refreshSession(ctx, c, resolved, conn, session, saved.LastLoginAt)
+			if err != nil {
+				return nil, err
+			}
+			if refreshed != nil {
+				return refreshed, nil
+			}
+		}
+		if usable {
+			progress.OK(ctx, progress.StageSession, "会话已失效，重新登录")
+		}
 	}
 	return s.login(ctx, c, resolved, conn)
+}
+
+// refreshSession 尝试续期会话，避免重新登录与打码。
+//
+//   - 续期成功：返回已落库的新会话
+//   - 不支持续期、或刷新令牌已失效：返回 (nil, nil)，由调用方重新登录
+//   - 网络故障 / 被限流 / 落库失败：返回错误。此时重新登录多半同样失败，还会白白消耗一次打码
+func (s *Service) refreshSession(
+	ctx context.Context,
+	c *storage.Channel,
+	resolved *connector.Channel,
+	conn connector.Connector,
+	session *connector.AuthSession,
+	lastLoginAt *time.Time,
+) (*connector.AuthSession, error) {
+	refresher, ok := conn.(connector.SessionRefresher)
+	if !ok {
+		return nil, nil
+	}
+	refreshed, err := refresher.RefreshSession(ctx, resolved, session)
+	if errors.Is(err, connector.ErrRefreshUnsupported) {
+		return nil, nil
+	}
+	if err != nil && !isTransientError(err) {
+		progress.OK(ctx, progress.StageSession, "会话续期失败，重新登录："+err.Error())
+		return nil, nil
+	}
+	if err == nil {
+		err = s.persistSession(c.ID, refreshed, lastLoginAt)
+	}
+	if err != nil {
+		progress.Fail(ctx, progress.StageSession, err.Error())
+		_ = s.Channels.SetLastError(c.ID, err.Error())
+		return nil, err
+	}
+	_ = s.Channels.SetLastError(c.ID, "")
+	progress.OK(ctx, progress.StageSession, "会话已续期，跳过登录")
+	return refreshed, nil
+}
+
+// isTransientError 判断是否为网络故障或限流这类稍后重试即可恢复的错误。
+func isTransientError(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var statusErr *connector.StatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests
 }
 
 func (s *Service) login(
@@ -469,7 +582,7 @@ func (s *Service) login(
 		_ = s.Channels.SetLastError(c.ID, err.Error())
 		return nil, err
 	}
-	if err := s.persistSession(c.ID, session); err != nil {
+	if err := s.persistSession(c.ID, session, &finished); err != nil {
 		progress.Fail(ctx, progress.StageLogin, err.Error())
 		return nil, err
 	}
@@ -478,7 +591,8 @@ func (s *Service) login(
 	return session, nil
 }
 
-func (s *Service) persistSession(channelID uint, session *connector.AuthSession) error {
+// persistSession 加密保存会话。lastLoginAt 是最近一次真正登录的时间，续期时应沿用原值。
+func (s *Service) persistSession(channelID uint, session *connector.AuthSession, lastLoginAt *time.Time) error {
 	acc, err := s.Cipher.Encrypt(session.AccessToken)
 	if err != nil {
 		return fmt.Errorf("encrypt access token: %w", err)
@@ -491,7 +605,6 @@ func (s *Service) persistSession(channelID uint, session *connector.AuthSession)
 	if err != nil {
 		return fmt.Errorf("encrypt csrf: %w", err)
 	}
-	now := time.Now()
 	expires := session.ExpiresAt
 	return s.AuthSessions.Upsert(&storage.AuthSession{
 		ChannelID:         channelID,
@@ -500,7 +613,7 @@ func (s *Service) persistSession(channelID uint, session *connector.AuthSession)
 		CookieCipher:      cookie,
 		CSRFTokenCipher:   csrf,
 		ExpiresAt:         &expires,
-		LastLoginAt:       &now,
+		LastLoginAt:       lastLoginAt,
 	})
 }
 
