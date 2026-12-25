@@ -33,7 +33,8 @@ const (
 // CredentialMode + PasswordCipher 的语义重载：
 //   - password 模式（默认）：Username + PasswordCipher 存账号密码，由 Connector.Login 用
 //   - token    模式：PasswordCipher 存 JSON blob（NewAPI: {access_token,cookie,user_id} / Sub2API: {access_token}），
-//     channel.Service 解析后直接构造 AuthSession，跳过 Login。Username 字段在 token 模式下保留
+//     channel.Service 解析后直接构造 AuthSession，跳过 Login。NewAPI 的 cookie 若为
+//     new_api_refresh，则只用于首次续期，之后轮换出的会话存放在 AuthSession 表。Username 字段在 token 模式下保留
 //     用户填写的备注（一般是邮箱），仅做展示。
 //
 // 复用 PasswordCipher 而不新增 TokenCipher 是为了让现有的 GORM 行 / 加密路径 / 迁移流程零变动。

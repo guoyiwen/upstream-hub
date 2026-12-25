@@ -21,6 +21,8 @@ func TestValidateNewAPITokenCredential(t *testing.T) {
 		{"网页临时令牌", `{"access_token":"Bearer eyJa.eyJb.c"}`, true},
 		{"旧凭据格式", `{"cookie":"session=x","user_id":"1"}`, false},
 		{"Cookie 缺少 User ID", `{"cookie":"session=x"}`, true},
+		{"浏览器刷新令牌", `{"cookie":"new_api_refresh=sid.x; Path=/api/user/auth; HttpOnly"}`, false},
+		{"刷新令牌为空", `{"cookie":"new_api_refresh="}`, true},
 		{"全空", `{}`, true},
 	}
 	for _, tc := range cases {

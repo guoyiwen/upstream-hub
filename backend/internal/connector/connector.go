@@ -84,6 +84,9 @@ type Connector interface {
 // ErrRefreshUnsupported 当前会话不带刷新凭据，无法续期，只能重新登录。
 var ErrRefreshUnsupported = errors.New("session refresh is not supported")
 
+// NewAPIRefreshCookieName 新版 NewAPI 登录后下发的刷新令牌 Cookie，只用于续期接口。
+const NewAPIRefreshCookieName = "new_api_refresh"
+
 // SessionRefresher 可选接口：能在不重新登录（不打码）的前提下续期会话的 Connector 实现它。
 //
 // 刷新凭据通常一次性有效，调用方必须把返回的新会话落库，旧会话不可再用。

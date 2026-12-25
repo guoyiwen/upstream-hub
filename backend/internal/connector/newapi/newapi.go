@@ -20,9 +20,6 @@ import (
 // 只带 Cookie、不带 Authorization 头时也会返回它。旧版响应没有 code 字段。
 const codeAuthUnauthorized = "AUTH_UNAUTHORIZED"
 
-// refreshCookieName 新版 NewAPI 登录后下发的刷新令牌 Cookie，只用于 /api/user/auth/refresh。
-const refreshCookieName = "new_api_refresh"
-
 // defaultAccessTokenTTL 新版登录响应缺少过期时间时的兜底有效期。
 const defaultAccessTokenTTL = 15 * time.Minute
 
@@ -160,7 +157,7 @@ func (b authBundle) toSession(cookies []*http.Cookie) (*connector.AuthSession, e
 		session.ExpiresAt = time.Unix(b.AccessExpiresAt, 0)
 	}
 	for _, cookie := range cookies {
-		if cookie.Name == refreshCookieName && cookie.Value != "" {
+		if cookie.Name == connector.NewAPIRefreshCookieName && cookie.Value != "" {
 			session.Cookie = cookie.Name + "=" + cookie.Value
 		}
 	}
@@ -170,7 +167,7 @@ func (b authBundle) toSession(cookies []*http.Cookie) (*connector.AuthSession, e
 // RefreshSession 用刷新令牌换取新的访问令牌，无需账号密码和打码。仅新版 NewAPI 的登录会话支持。
 // 上游每次都会轮换刷新令牌，旧令牌随即失效。
 func (c *Client) RefreshSession(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.AuthSession, error) {
-	if session == nil || !strings.HasPrefix(session.Cookie, refreshCookieName+"=") {
+	if session == nil || !strings.HasPrefix(session.Cookie, connector.NewAPIRefreshCookieName+"=") {
 		return nil, connector.ErrRefreshUnsupported
 	}
 	site := strings.TrimRight(ch.SiteURL, "/")

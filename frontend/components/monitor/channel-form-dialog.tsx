@@ -87,6 +87,11 @@ function initialState(c?: Channel | null): FormState {
   }
 }
 
+/** 新版 NewAPI 的刷新令牌 Cookie；填写它时后端会自动续期，不需要 User ID。 */
+function hasNewAPIRefreshCookie(cookie: string): boolean {
+  return /(^|;)\s*new_api_refresh=[^;\s]/.test(cookie)
+}
+
 /**
  * buildTokenCredential 把当前表单里的 token 字段序列化成后端期望的 JSON 字符串。
  * 字段命名与 channel/service.go 里的 NewAPITokenCredential / Sub2APITokenCredential 对齐。
@@ -148,8 +153,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             if (!form.newapi_access_token.trim()) {
               if (!form.newapi_cookie.trim())
                 throw new Error("NewAPI token 模式必须填写访问令牌或 Cookie")
-              if (!form.newapi_user_id.trim())
-                throw new Error("NewAPI 使用 Cookie 时必须填写 User ID")
+              if (!hasNewAPIRefreshCookie(form.newapi_cookie) && !form.newapi_user_id.trim())
+                throw new Error("NewAPI 使用旧版 Cookie 时必须填写 User ID")
             }
           }
         } else {
@@ -391,17 +396,17 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                       disabled={submitting}
                     />
                     <p className="text-[11px] text-muted-foreground">
-                      NewAPI v1.0.0-rc.22 及以上版本只支持访问令牌
+                      可在创建时设为不过期；已填写时忽略下方 Cookie
                     </p>
                   </div>
                   <div className="space-y-1.5">
-                    <Label htmlFor="newapi-cookie">Cookie（仅旧版站点，已填访问令牌时忽略）</Label>
+                    <Label htmlFor="newapi-cookie">Cookie</Label>
                     <Textarea
                       id="newapi-cookie"
                       placeholder={
                         isEdit
                           ? "留空 = 不修改；填写则覆盖原 token"
-                          : "粘贴整段 Cookie 字符串，例：session=...; ..."
+                          : "新版站点：new_api_refresh=...；旧版站点：session=..."
                       }
                       value={form.newapi_cookie}
                       onChange={(e) => setForm({ ...form, newapi_cookie: e.target.value })}
@@ -409,6 +414,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                       className="field-sizing-fixed min-w-0 max-w-full resize-y text-xs font-mono"
                       disabled={submitting}
                     />
+                    <p className="text-[11px] text-muted-foreground">
+                      NewAPI v1.0.0-rc.22 及以上版本需填 new_api_refresh，系统会自动续期，最长约 30 天
+                    </p>
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="newapi-user-id">User ID（仅旧版站点需要）</Label>
@@ -554,7 +562,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
  */
 function NewAPITokenHelp() {
   return (
-    <Popover>
+    // modal：否则外层 Dialog 的滚动锁会拦截弹层内的滚轮事件
+    <Popover modal>
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -564,7 +573,10 @@ function NewAPITokenHelp() {
           如何获取？
         </button>
       </PopoverTrigger>
-      <PopoverContent className="w-80 text-xs" align="end">
+      <PopoverContent
+        className="max-h-(--radix-popover-content-available-height) w-80 overflow-y-auto text-xs"
+        align="end"
+      >
         <p className="font-medium text-foreground">获取访问令牌</p>
         <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-muted-foreground">
           <li>登录 NewAPI 站点，打开个人的安全设置</li>
@@ -574,7 +586,17 @@ function NewAPITokenHelp() {
         <p className="mt-1 text-muted-foreground">
           不要使用 <span className="font-mono">sk-</span> 开头的 API 密钥，也不要复制浏览器请求里 <span className="font-mono">eyJ</span> 开头的临时令牌。
         </p>
-        <p className="mt-2 font-medium text-foreground">获取 Cookie（仅旧版站点）</p>
+        <p className="mt-2 font-medium text-foreground">获取 new_api_refresh（新版站点）</p>
+        <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-muted-foreground">
+          <li>打开无痕窗口，按 F12 切到 Network 标签，再登录站点</li>
+          <li>点开最近一次 <span className="font-mono">login</span> 或 <span className="font-mono">refresh</span> 请求，在响应头的 Set-Cookie 里找到 <span className="font-mono text-foreground">new_api_refresh</span></li>
+          <li>复制整段 <span className="font-mono">new_api_refresh=xxxxx</span></li>
+          <li>直接关闭无痕窗口，不要点退出登录，也不要继续使用这个登录</li>
+        </ol>
+        <p className="mt-1 text-muted-foreground">
+          它每次续期都会更换，与浏览器共用会导致登录失效；它代表完整的登录状态，请勿泄露。
+        </p>
+        <p className="mt-2 font-medium text-foreground">获取 Cookie（旧版站点）</p>
         <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-muted-foreground">
           <li>在浏览器登录 NewAPI 站点</li>
           <li>按 F12 打开 DevTools，切到 Application / 存储 标签</li>

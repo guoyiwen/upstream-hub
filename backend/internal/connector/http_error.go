@@ -10,7 +10,7 @@ import (
 const maxHTTPErrorSummaryRunes = 300
 
 // ErrCookieAuthUnsupported 上游版本不再接受 Cookie 会话鉴权，必须改用访问令牌。
-var ErrCookieAuthUnsupported = errors.New("该站点的 NewAPI 版本已不支持 Cookie 鉴权，请改用访问令牌（在站点的安全设置里创建）")
+var ErrCookieAuthUnsupported = errors.New("该站点的 NewAPI 版本已不支持 Cookie 鉴权，请改用访问令牌（在站点的安全设置里创建）或 new_api_refresh Cookie")
 
 // StatusError 上游返回的 HTTP 错误状态，调用方可用 errors.As 取出状态码与错误码。
 type StatusError struct {
