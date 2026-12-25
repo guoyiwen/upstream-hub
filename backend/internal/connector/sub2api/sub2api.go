@@ -85,9 +85,8 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	}
 
 	var data struct {
-		Requires2FA bool   `json:"requires_2fa"`
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
+		Requires2FA bool `json:"requires_2fa"`
+		tokenPair
 	}
 	if err := json.Unmarshal(wrapped.Data, &data); err != nil {
 		return nil, fmt.Errorf("sub2api login data: %w", err)
@@ -95,18 +94,69 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	if data.Requires2FA {
 		return nil, errors.New("sub2api account requires 2FA; please disable it for monitoring accounts")
 	}
-	if data.AccessToken == "" {
-		return nil, errors.New("sub2api login: empty access_token")
+	session, err := data.tokenPair.toSession()
+	if err != nil {
+		return nil, fmt.Errorf("sub2api login: %w", err)
 	}
+	return session, nil
+}
 
-	expires := time.Now().Add(time.Duration(data.ExpiresIn) * time.Second)
-	if data.ExpiresIn <= 0 {
+// tokenPair Sub2API 登录与续期接口共用的令牌字段。旧版站点不返回 refresh_token。
+type tokenPair struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+}
+
+// toSession 转成 AuthSession；刷新令牌存进 Cookie 字段，供 RefreshSession 使用。
+func (p tokenPair) toSession() (*connector.AuthSession, error) {
+	if p.AccessToken == "" {
+		return nil, errors.New("empty access_token")
+	}
+	expires := time.Now().Add(time.Duration(p.ExpiresIn) * time.Second)
+	if p.ExpiresIn <= 0 {
 		expires = time.Now().Add(time.Hour)
 	}
 	return &connector.AuthSession{
-		AccessToken: data.AccessToken,
+		AccessToken: p.AccessToken,
+		Cookie:      p.RefreshToken,
 		ExpiresAt:   expires,
 	}, nil
+}
+
+// RefreshSession 用刷新令牌换取新的访问令牌，无需账号密码和打码。
+// 上游每次都会轮换刷新令牌，旧令牌随即失效。
+func (c *Client) RefreshSession(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.AuthSession, error) {
+	if session == nil || session.Cookie == "" {
+		return nil, connector.ErrRefreshUnsupported
+	}
+	resp, err := c.http.R().
+		SetContext(ctx).
+		SetHeader("Content-Type", "application/json").
+		SetBody(map[string]string{"refresh_token": session.Cookie}).
+		Post(strings.TrimRight(ch.SiteURL, "/") + "/api/v1/auth/refresh")
+	if err != nil {
+		return nil, fmt.Errorf("sub2api refresh http: %w", err)
+	}
+	if resp.IsError() {
+		return nil, fmt.Errorf("sub2api refresh: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+	}
+	var wrapped sub2Resp
+	if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
+		return nil, fmt.Errorf("sub2api refresh decode: %w", err)
+	}
+	if wrapped.Code != 0 {
+		return nil, fmt.Errorf("sub2api refresh: %s", wrapped.Message)
+	}
+	var data tokenPair
+	if err := json.Unmarshal(wrapped.Data, &data); err != nil {
+		return nil, fmt.Errorf("sub2api refresh data: %w", err)
+	}
+	refreshed, err := data.toSession()
+	if err != nil {
+		return nil, fmt.Errorf("sub2api refresh: %w", err)
+	}
+	return refreshed, nil
 }
 
 func (c *Client) CheckAuth(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) error {
