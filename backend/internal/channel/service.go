@@ -272,7 +272,7 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		}
 		if token := normalizeAccessToken(cred.AccessToken); token != "" {
 			if isJWT(token) {
-				return errors.New("这是网页登录的临时令牌，很快会过期；请在站点的安全设置里创建访问令牌")
+				return errors.New("这是网页登录的临时令牌，很快会过期；请改用站点安全设置里创建的访问令牌，或填写 new_api_refresh")
 			}
 			return nil
 		}
