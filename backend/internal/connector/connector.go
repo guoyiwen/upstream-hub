@@ -44,9 +44,10 @@ type AuthSession struct {
 	// 不是机密信息，channel 层按明文存。
 	UserID      string
 	AccessToken string
-	Cookie      string
-	CSRFToken   string
-	ExpiresAt   time.Time
+	// Cookie NewAPI 存会话 Cookie 或 new_api_refresh；Sub2API 存 refresh_token，仅用于续期。
+	Cookie    string
+	CSRFToken string
+	ExpiresAt time.Time
 }
 
 // BalanceResult 一次余额采集结果。Balance 已经换算成显示单位（一般是 USD 等值）。
